@@ -1,3 +1,5 @@
+mod mcp;
+
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
@@ -266,20 +268,36 @@ fn execute(root: &Path, safe: bool, planning: bool, name: &str, a: &Value) -> Re
     }
 }
 
-struct App { cfg: Config, http: ureq::Agent, root: PathBuf, system: String, messages: Vec<Value>, planning: bool, plan_ready: bool, safe: bool }
+struct App { cfg: Config, http: ureq::Agent, root: PathBuf, system: String, messages: Vec<Value>, planning: bool, plan_ready: bool, safe: bool, mcp: Option<mcp::Mcp> }
 impl App {
     fn new(cfg: Config, safe: bool) -> Result<Self, String> {
         let root = fs::canonicalize(env::current_dir().map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
         let rules = rules(&root)?;
         let system = if rules.is_empty() { SYSTEM.to_string() } else { format!("{SYSTEM}\n\nПравила проекта:\n{rules}") };
         let http = ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(20)).timeout_read(Duration::from_secs(180)).timeout_write(Duration::from_secs(60)).build();
-        Ok(Self { cfg, http, root, system, messages: Vec::new(), planning: false, plan_ready: false, safe })
+        let mcp_path = root.join(".low-agent").join("mcp.json");
+        let mcp = if mcp_path.exists() {
+            let path = existing(&root, ".low-agent/mcp.json")?;
+            let text = read_text(&path)?;
+            let value: Value = serde_json::from_str(&text).map_err(|e| format!("mcp.json: {e}"))?;
+            let command = value.get("command").and_then(Value::as_str).unwrap_or("");
+            let args = value.get("args").unwrap_or(&Value::Null).to_string();
+            if confirm(&format!("MCP-сервер получит ваши права и может изменять любые файлы и обращаться к сети. Доверять на эту сессию и запустить?\nКоманда: {command}\nАргументы: {args}")) {
+                match mcp::Mcp::start(&root, &value) {
+                    Ok(server) => { eprintln!("MCP: подключено инструментов: {}", server.tools.len()); Some(server) }
+                    Err(e) => { eprintln!("MCP отключён: {e}"); None }
+                }
+            } else { eprintln!("MCP отключён."); None }
+        } else { None };
+        Ok(Self { cfg, http, root, system, messages: Vec::new(), planning: false, plan_ready: false, safe, mcp })
     }
     fn request(&self) -> Result<Value, String> {
         let system = if self.planning { format!("{}\n\n{PLAN}", self.system) } else { self.system.clone() };
         let mut messages = vec![json!({"role":"system","content":system})];
         messages.extend(self.messages.iter().cloned());
-        let body = json!({"model":self.cfg.model,"messages":messages,"tools":definitions(self.planning),"tool_choice":"auto","stream":false});
+        let mut tools = definitions(self.planning);
+        if !self.planning { if let Some(mcp) = &self.mcp { tools.extend(mcp.tools.iter().cloned()); } }
+        let body = json!({"model":self.cfg.model,"messages":messages,"tools":tools,"tool_choice":"auto","stream":false});
         let mut req = self.http.post(&format!("{}/chat/completions", self.cfg.url)).set("Content-Type", "application/json");
         if !self.cfg.key.is_empty() { req = req.set("Authorization", &format!("Bearer {}", self.cfg.key)); }
         let response = match req.send_json(body) {
@@ -321,7 +339,13 @@ impl App {
                 let raw = call["function"]["arguments"].as_str().unwrap_or_default();
                 eprintln!("[ tool ] {name}");
                 let result = match serde_json::from_str::<Value>(raw) {
-                    Ok(args) if args.is_object() => execute(&self.root, self.safe, self.planning, name, &args),
+                    Ok(args) if args.is_object() => {
+                        if name.starts_with("mcp_tool_") {
+                            if self.planning { Err("MCP запрещён в режиме планирования".into()) }
+                            else if let Some(mcp) = &mut self.mcp { mcp.execute(name, &args) }
+                            else { Err("MCP отключён".into()) }
+                        } else { execute(&self.root, self.safe, self.planning, name, &args) }
+                    },
                     Ok(_) => Err("Аргументы должны быть объектом".into()),
                     Err(e) => Err(format!("Ошибка JSON аргументов: {e}")),
                 };
@@ -340,12 +364,25 @@ fn welcome(colors: bool, model: &str) {
      /     \       @
     (_/   \_)"#;
     if colors { print!("\x1b[32m"); }
-    println!("+--------------------------------------+\n|  LOW-CLI-AGENT / TERMINAL    v0.1.0  |\n+--------------------------------------+\n{art}\n\n  [ подключение ]  {model}\n  [ помощь ]       /help\n  [ выход ]        /exit\n----------------------------------------");
+    println!("+--------------------------------------+\n|  LOW-CLI-AGENT / TERMINAL    v0.2.0  |\n+--------------------------------------+\n{art}\n\n  [ подключение ]  {model}\n  [ помощь ]       /help\n  [ выход ]        /exit\n----------------------------------------");
     if colors { print!("\x1b[0m"); }
 }
 
+fn skill(root: &Path, name: &str) -> Result<String, String> {
+    match name {
+        "review" => Ok("Проведи ревью кода: найди ошибки, риски безопасности и недостаток тестов. Укажи конкретные файлы и строки. Не изменяй файлы без отдельной просьбы.".into()),
+        "explain" => Ok("Изучи относящийся к задаче код и объясни его устройство, поток данных и важные ограничения. Не изменяй файлы без отдельной просьбы.".into()),
+        "test" => Ok("Изучи проект и предложи необходимые тесты. При необходимости запусти существующие тесты после обязательного подтверждения команды. Сообщи реальные результаты.".into()),
+        _ => {
+            if name.is_empty() || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_') { return Err("Имя навыка: только латинские буквы, цифры, - и _".into()); }
+            let path = format!(".low-agent/skills/{name}.md");
+            read_text(&existing(root, &path)?)
+        }
+    }
+}
+
 fn help() {
-    println!("low-cli-agent.exe [--safe] [\"задача\"]\n/plan <задача> — план без изменений\nок — утвердить план\n/clear — очистить историю\n/help — справка\n/exit — выход\n--safe требует подтверждения записи; команды требуют подтверждения всегда.");
+    println!("low-cli-agent.exe [--safe] [\"задача\"]\n/plan <задача> — план без изменений\nок — утвердить план\n/clear — очистить историю\n/skill <имя> <задача> — навык (review, explain, test или файл)\n/help — справка\n/exit — выход\n--safe требует подтверждения записи; команды требуют подтверждения всегда.");
 }
 fn run() -> Result<(), String> {
     let colors = console_setup();
@@ -389,7 +426,15 @@ fn run() -> Result<(), String> {
             "/plan" => { println!("Укажите задачу: /plan <задача>"); continue; }
             _ => ()
         }
-        let text = if let Some(task) = input.strip_prefix("/plan ") {
+        let skill_prompt = if let Some(rest) = input.strip_prefix("/skill ") {
+            let (name, task) = rest.trim().split_once(' ').unwrap_or((rest.trim(), ""));
+            match skill(&app.root, name) {
+                Ok(instructions) => Some(format!("Навык {name}:\n{instructions}\n\nЗадача пользователя: {task}")),
+                Err(e) => { eprintln!("Навык: {e}"); continue; }
+            }
+        } else { None };
+        let text = if let Some(text) = skill_prompt.as_deref() { text }
+        else if let Some(task) = input.strip_prefix("/plan ") {
             if task.trim().is_empty() { println!("Укажите задачу после /plan."); continue; }
             app.planning = true; app.plan_ready = false; task.trim()
         } else if app.planning && app.plan_ready && matches!(input.to_lowercase().as_str(), "ок" | "окей" | "ok" | "okay") {
