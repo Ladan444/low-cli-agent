@@ -1,9 +1,10 @@
 [package]
 name = "low-cli-agent"
-version = "0.2.0"
+version = "0.4.0"
 edition = "2021"
 
 [dependencies]
+crossterm = "0.28"
 serde_json = "1"
 ureq = { version = "2", default-features = false, features = ["tls", "json"] }
 

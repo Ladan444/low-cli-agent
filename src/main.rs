@@ -1,4 +1,9 @@
+mod ui_preview;
+mod cli;
 mod mcp;
+mod setup;
+mod state;
+use state::{Mode, Effort, Permission, Group, Permissions, Usage};
 
 use serde_json::{json, Value};
 use std::{
@@ -40,7 +45,7 @@ fn clip(text: &str, max: usize) -> String {
     format!("{}\n... [вывод обрезан]", &text[..end])
 }
 
-struct Config { url: String, key: String, model: String }
+struct Config { url: String, key: String, model: String, max_context: u64 }
 fn config() -> Result<Config, String> {
     let here = env::current_dir().map_err(|e| e.to_string())?.join("config.env");
     let beside = env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("config.env")));
@@ -69,7 +74,11 @@ fn config() -> Result<Config, String> {
     let model = get("LLM_MODEL")?.trim().to_string();
     if !(url.starts_with("https://") || url.starts_with("http://")) { return Err("LLM_API_URL должен начинаться с https:// или http://".into()); }
     if model.is_empty() { return Err("Не задан LLM_MODEL".into()); }
-    Ok(Config { url, key, model })
+    let max_raw = get("MAX_CONTEXT_TOKENS")?;
+    let max_context = if max_raw.trim().is_empty() { 128_000 } else {
+        max_raw.trim().parse::<u64>().ok().filter(|v| *v > 0).ok_or("MAX_CONTEXT_TOKENS должно быть положительным целым")?
+    };
+    Ok(Config { url, key, model, max_context })
 }
 
 fn relative(input: &str) -> Result<PathBuf, String> {
@@ -268,7 +277,7 @@ fn execute(root: &Path, safe: bool, planning: bool, name: &str, a: &Value) -> Re
     }
 }
 
-struct App { cfg: Config, http: ureq::Agent, root: PathBuf, system: String, messages: Vec<Value>, planning: bool, plan_ready: bool, safe: bool, mcp: Option<mcp::Mcp> }
+struct App { cfg: Config, http: ureq::Agent, root: PathBuf, system: String, messages: Vec<Value>, planning: bool, plan_ready: bool, perms: Permissions, mode: Mode, effort: Effort, usage: Usage, mcp: Option<mcp::Mcp> }
 impl App {
     fn new(cfg: Config, safe: bool) -> Result<Self, String> {
         let root = fs::canonicalize(env::current_dir().map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
@@ -289,10 +298,12 @@ impl App {
                 }
             } else { eprintln!("MCP отключён."); None }
         } else { None };
-        Ok(Self { cfg, http, root, system, messages: Vec::new(), planning: false, plan_ready: false, safe, mcp })
+        Ok(Self { cfg, http, root, system, messages: Vec::new(), planning: false, plan_ready: false, perms: Permissions::new(safe), mode: Mode::Act, effort: Effort::Med, usage: Usage::default(), mcp })
     }
     fn request(&self) -> Result<Value, String> {
-        let system = if self.planning { format!("{}\n\n{PLAN}", self.system) } else { self.system.clone() };
+        let context = self.usage.current_context.map(|n| format!("{n}/{} ({:.1}%)", self.cfg.max_context, n as f64 * 100.0 / self.cfg.max_context as f64)).unwrap_or_else(|| "неизвестно".into());
+        let instruction = match self.effort { Effort::Low => "Отвечай кратко, избегай лишних пояснений.", Effort::Med => "Уделяй задаче разумное внимание.", Effort::High => "Внимательно анализируй архитектуру, граничные случаи и возможные ошибки." };
+        let system = format!("{}\n{}\n[SYSTEM STATE]\nAction Mode: {:?}\nReasoning Effort: {:?}\nContext Usage (approx.): {}\n[BEHAVIOR RULES]\n{}\n{}\nПри заполнении контекста более 85% предупреди пользователя о /compact.", self.system, if self.planning { PLAN } else { "" }, self.mode, self.effort, context, if self.planning { PLAN } else { "Работай с учётом текущих разрешений." }, instruction);
         let mut messages = vec![json!({"role":"system","content":system})];
         messages.extend(self.messages.iter().cloned());
         let mut tools = definitions(self.planning);
@@ -319,6 +330,7 @@ impl App {
         for _ in 0..MAX_ROUNDS {
             eprintln!("[ ... ] думаю");
             let response = self.request()?;
+            self.usage.record(response.pointer("/usage/prompt_tokens").and_then(Value::as_u64), response.pointer("/usage/completion_tokens").and_then(Value::as_u64), response.pointer("/usage/total_tokens").and_then(Value::as_u64));
             let message = response.pointer("/choices/0/message").and_then(Value::as_object).ok_or("В ответе отсутствует choices[0].message")?;
             let content = message.get("content").and_then(Value::as_str).unwrap_or("");
             let calls = message.get("tool_calls").and_then(Value::as_array).cloned().unwrap_or_default();
@@ -340,11 +352,22 @@ impl App {
                 eprintln!("[ tool ] {name}");
                 let result = match serde_json::from_str::<Value>(raw) {
                     Ok(args) if args.is_object() => {
-                        if name.starts_with("mcp_tool_") {
-                            if self.planning { Err("MCP запрещён в режиме планирования".into()) }
-                            else if let Some(mcp) = &mut self.mcp { mcp.execute(name, &args) }
-                            else { Err("MCP отключён".into()) }
-                        } else { execute(&self.root, self.safe, self.planning, name, &args) }
+                        let group = match name {
+                            "list_dir" | "read_file" | "search_text" => Some(Group::Read),
+                            "write_file" | "patch_file" => Some(Group::Write),
+                            "run_cmd" => Some(Group::Exec),
+                            n if n.starts_with("mcp_tool_") => Some(Group::Mcp),
+                            _ => None,
+                        };
+                        match group {
+                            None => Err(format!("Неизвестный инструмент: {name}")),
+                            Some(group) => match self.perms.effective(self.mode, group) {
+                                Permission::Deny => Err("Инструмент запрещён текущими правами".into()),
+                                Permission::Ask if group != Group::Exec && !confirm(&format!("Инструмент {name}, аргументы: {}", clip(&args.to_string(), 2000))) => Err("Действие отклонено пользователем".into()),
+                                _ if group == Group::Mcp => match &mut self.mcp { Some(mcp) => mcp.execute(name, &args), None => Err("MCP отключён".into()) },
+                                _ => execute(&self.root, false, self.planning, name, &args),
+                            }
+                        }
                     },
                     Ok(_) => Err("Аргументы должны быть объектом".into()),
                     Err(e) => Err(format!("Ошибка JSON аргументов: {e}")),
@@ -364,7 +387,7 @@ fn welcome(colors: bool, model: &str) {
      /     \       @
     (_/   \_)"#;
     if colors { print!("\x1b[32m"); }
-    println!("+--------------------------------------+\n|  LOW-CLI-AGENT / TERMINAL    v0.2.0  |\n+--------------------------------------+\n{art}\n\n  [ подключение ]  {model}\n  [ помощь ]       /help\n  [ выход ]        /exit\n----------------------------------------");
+    println!("+--------------------------------------+\n|  LOW-CLI-AGENT / TERMINAL    v0.4.0  |\n+--------------------------------------+\n{art}\n\n  [ подключение ]  {model}\n  [ команды ]      Tab  /help\n  [ выход ]        /exit\n----------------------------------------");
     if colors { print!("\x1b[0m"); }
 }
 
@@ -382,49 +405,108 @@ fn skill(root: &Path, name: &str) -> Result<String, String> {
 }
 
 fn help() {
-    println!("low-cli-agent.exe [--safe] [\"задача\"]\n/plan <задача> — план без изменений\nок — утвердить план\n/clear — очистить историю\n/skill <имя> <задача> — навык (review, explain, test или файл)\n/help — справка\n/exit — выход\n--safe требует подтверждения записи; команды требуют подтверждения всегда.");
+    println!("low-cli-agent.exe [--safe] [\"задача\"]\nlow-cli-agent.exe --setup — настройка OpenRouter\nTab — список команд\n/open-router-free-model-helper — мастер OpenRouter\n/model [идентификатор] — показать или сменить модель в текущей сессии\n/plan <задача> — план без изменений\nок — утвердить план\n/clear — очистить историю\n/skill <имя> <задача> — навык (review, explain, test или файл)\n/help — справка\n/exit — выход\n--safe требует подтверждения записи; команды требуют подтверждения всегда.");
 }
 fn run() -> Result<(), String> {
     let colors = console_setup();
     let mut safe = false;
+    let mut ui_preview_requested = false;
+    let mut setup_requested = false;
     let mut parts = Vec::new();
     let mut options_done = false;
     for arg in env::args().skip(1) {
         if !options_done && arg == "--" { options_done = true; }
         else if !options_done && arg == "--safe" { safe = true; }
+        else if !options_done && arg == "--ui-preview" { ui_preview_requested = true; }
+        else if !options_done && arg == "--setup" { setup_requested = true; }
         else if !options_done && (arg == "--help" || arg == "-h") { help(); return Ok(()); }
         else if !options_done && arg.starts_with("--") { return Err(format!("Неизвестный параметр: {arg}")); }
         else { parts.push(arg); }
     }
-    let mut app = App::new(config()?, safe)?;
+    if ui_preview_requested {
+        if safe || setup_requested || !parts.is_empty() { return Err("Используйте --ui-preview без других аргументов".into()); }
+        return ui_preview::run().map_err(|e| format!("Ошибка предпросмотра терминала: {e}"));
+    }
+    if setup_requested {
+        if safe || !parts.is_empty() { return Err("Используйте --setup без других аргументов".into()); }
+        return setup::run();
+    }
+    let initial_config = match config() {
+        Ok(cfg) => cfg,
+        Err(e) if parts.is_empty() => {
+            eprintln!("Настройки не загружены: {e}\nВведите /open-router-free-model-helper или нажмите Tab.");
+            Config { url: String::new(), key: String::new(), model: String::new(), max_context: 128_000 }
+        }
+        Err(e) => return Err(e),
+    };
+    let mut app = App::new(initial_config, safe)?;
     if !parts.is_empty() {
         let prompt = parts.join(" ");
         if let Some(task) = prompt.strip_prefix("/plan ") {
             if task.trim().is_empty() { return Err("Укажите задачу после /plan".into()); }
-            app.planning = true;
+            app.planning = true; app.mode = Mode::Plan;
             return app.turn(task.trim());
         }
         return app.turn(&prompt);
     }
     welcome(colors, &app.cfg.model);
     loop {
-        if colors { print!("\x1b[32mlow:~$ \x1b[0m"); } else { print!("low:~$ "); }
-        io::stdout().flush().map_err(|e| e.to_string())?;
-        let mut input = String::new();
-        match io::stdin().read_line(&mut input) {
-            Ok(0) => break,
-            Ok(_) => (),
-            Err(e) if e.kind() == io::ErrorKind::InvalidData => { eprintln!("Ввод не является корректным UTF-8."); continue; }
-            Err(e) => return Err(e.to_string()),
-        }
+        let input = match cli::read_line(colors) {
+            Ok(Some(line)) => line,
+            Ok(None) => break,
+            Err(e) => { eprintln!("Ошибка ввода: {e}"); break; }
+        };
         let input = input.trim();
         if input.is_empty() { continue; }
         match input {
             "/exit" | "/quit" => break,
-            "/help" => { help(); continue; }
-            "/clear" => { app.messages.clear(); app.planning = false; app.plan_ready = false; println!("История очищена."); continue; }
+            "/help" => { help(); println!("/mode plan|act|auto — режим\n/effort low|med|high — глубина\n/perms [группа auto|ask|deny] — разрешения"); continue; }
+            "/open-router-free-model-helper" => {
+                match setup::run() {
+                    Ok(()) => match config() {
+                        Ok(cfg) => { app.cfg = cfg; app.messages.clear(); app.usage.clear_context(); app.planning = false; app.mode = Mode::Act; app.plan_ready = false; println!("Настройки загружены; история очищена. Модель: {}", app.cfg.model); }
+                        Err(e) => eprintln!("Не удалось загрузить настройки: {e}"),
+                    },
+                    Err(e) => eprintln!("Настройка: {e}"),
+                }
+                continue;
+            }
+            "/model" => { println!("Текущая модель: {}", if app.cfg.model.is_empty() { "не настроена" } else { &app.cfg.model }); continue; }
+            "/clear" => { app.messages.clear(); app.usage.clear_context(); app.planning = false; app.mode = Mode::Act; app.plan_ready = false; println!("История очищена."); continue; }
             "/plan" => { println!("Укажите задачу: /plan <задача>"); continue; }
             _ => ()
+        }
+        if input == "/mode" { println!("Режим: {:?}. Используйте /mode plan|act|auto", app.mode); continue; }
+        if let Some(arg) = input.strip_prefix("/mode ") {
+            let mode = match arg.trim() { "plan" => Some(Mode::Plan), "act" => Some(Mode::Act), "auto" => Some(Mode::Auto), _ => None };
+            if let Some(mode) = mode { app.mode = mode; app.planning = mode == Mode::Plan; app.plan_ready = false; println!("Режим: {:?}", mode); } else { eprintln!("Используйте /mode plan|act|auto"); }
+            continue;
+        }
+        if input == "/effort" { println!("Усилия: {:?}. Используйте /effort low|med|high", app.effort); continue; }
+        if let Some(arg) = input.strip_prefix("/effort ") {
+            match arg.trim() { "low" => app.effort = Effort::Low, "med" => app.effort = Effort::Med, "high" => app.effort = Effort::High, _ => { eprintln!("Используйте /effort low|med|high"); continue; } }
+            println!("Усилия: {:?}", app.effort); continue;
+        }
+        if input == "/perms" { println!("Права: {:?}", app.perms); continue; }
+        if let Some(arg) = input.strip_prefix("/perms ") {
+            let mut parts = arg.split_whitespace();
+            let group = match parts.next() { Some("read") => Some(Group::Read), Some("write") => Some(Group::Write), Some("exec") => Some(Group::Exec), Some("mcp") => Some(Group::Mcp), _ => None };
+            let perm = match parts.next() { Some("auto") => Some(Permission::Auto), Some("ask") => Some(Permission::Ask), Some("deny") => Some(Permission::Deny), _ => None };
+            match (group, perm, parts.next()) {
+                (Some(g), Some(p), None) => match app.perms.set(g, p) { Ok(()) => println!("Права: {:?}", app.perms), Err(e) => eprintln!("{e}") },
+                _ => eprintln!("Используйте /perms read|write|exec|mcp auto|ask|deny"),
+            }
+            continue;
+        }
+        if let Some(model) = input.strip_prefix("/model ") {
+            let model = model.trim();
+            if model.is_empty() { println!("Укажите идентификатор модели после /model."); }
+            else { app.cfg.model = model.to_string(); app.messages.clear(); app.usage.clear_context(); app.planning = false; app.mode = Mode::Act; app.plan_ready = false; println!("Модель для текущей сессии: {model}. История очищена; проверьте тариф модели у провайдера."); }
+            continue;
+        }
+        if app.cfg.url.is_empty() || app.cfg.model.is_empty() {
+            eprintln!("Сначала настройте подключение: /open-router-free-model-helper");
+            continue;
         }
         let skill_prompt = if let Some(rest) = input.strip_prefix("/skill ") {
             let (name, task) = rest.trim().split_once(' ').unwrap_or((rest.trim(), ""));
@@ -436,15 +518,15 @@ fn run() -> Result<(), String> {
         let text = if let Some(text) = skill_prompt.as_deref() { text }
         else if let Some(task) = input.strip_prefix("/plan ") {
             if task.trim().is_empty() { println!("Укажите задачу после /plan."); continue; }
-            app.planning = true; app.plan_ready = false; task.trim()
+            app.planning = true; app.mode = Mode::Plan; app.plan_ready = false; task.trim()
         } else if app.planning && app.plan_ready && matches!(input.to_lowercase().as_str(), "ок" | "окей" | "ok" | "okay") {
-            app.planning = false; app.plan_ready = false; "План утверждён. Приступай к реализации."
+            app.planning = false; app.mode = Mode::Act; app.plan_ready = false; "План утверждён. Приступай к реализации."
         } else { input };
         match app.turn(text) {
             Ok(()) => { if app.planning { app.plan_ready = true; } }
             Err(e) => {
                 eprintln!("Ошибка: {e}\nИстория очищена; уже выполненные действия не отменяются.");
-                app.messages.clear(); app.plan_ready = false;
+                app.messages.clear(); app.usage.clear_context(); app.plan_ready = false;
             }
         }
     }
