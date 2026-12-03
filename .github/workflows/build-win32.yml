@@ -18,6 +18,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install Rust target
         run: rustup target add i686-pc-windows-msvc
+      - name: Run tests on Windows x64 with x86 executable
+        run: cargo test --target i686-pc-windows-msvc
       - name: Build release
         run: cargo build --release --target i686-pc-windows-msvc
       - name: Check help output
@@ -37,9 +39,3 @@ jobs:
           name: low-cli-agent-win32
           path: low-cli-agent-win32.zip
           if-no-files-found: error
-      - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push'
-        uses: softprops/action-gh-release@v2
-        with:
-          files: low-cli-agent-win32.zip
-          generate_release_notes: true
